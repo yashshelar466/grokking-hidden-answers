@@ -1,23 +1,6 @@
-"""One-layer transformer, no LayerNorm. TODO: write this yourself.
+"""One-layer transformer with no LayerNorm, following Nanda et al. (2023).
 
-B = batch size, T = 3 tokens (a, b, =).
-
-Step               What it does                                      Output shape
-Embed              look up each token, add a learned position vector B, 3, 128
-Q, K, V            three linear maps, each split into 4 heads of 32  B, 4, 3, 32
-Scores             Q @ K^T / sqrt(32), mask the future, softmax      B, 4, 3, 3
-Attention output   scores @ V, join heads, linear map, add to input  B, 3, 128
-Keep last token    only the "=" position predicts                    B, 128
-MLP                128 -> 512, ReLU, 512 -> 128, add to input        B, 128
-Unembed            one score per possible answer                     B, p
-
-The other files rely on these names:
-  Transformer(p)   the whole model; model(x) takes (B, 3) token ids
-  model.attn       the attention layer, WITHOUT the residual add
-  model.tok        nn.Parameter of shape (p + 1, 128), the token embeddings
-  model.unembed    nn.Linear(128, p, bias=False)
-
-Check it with: python test_setup.py
+Shapes: B = batch size, T = 3 tokens (a, b, =), C = d_model = 128.
 """
 import torch
 import torch.nn as nn
@@ -27,16 +10,48 @@ import torch.nn.functional as F
 class Attention(nn.Module):
     def __init__(self, d_model, n_heads):
         super().__init__()
-        raise NotImplementedError("write Attention.__init__")
+        assert d_model % n_heads == 0
+        self.h = n_heads
+        self.d = d_model // n_heads  # size of each head
+        self.q = nn.Linear(d_model, d_model, bias=False)
+        self.k = nn.Linear(d_model, d_model, bias=False)
+        self.v = nn.Linear(d_model, d_model, bias=False)
+        self.o = nn.Linear(d_model, d_model, bias=False)
 
     def forward(self, x):
-        raise NotImplementedError("write Attention.forward")
+        B, T, C = x.shape
+
+        def split(z):  # (B, T, C) -> (B, heads, T, d)
+            return z.view(B, T, self.h, self.d).transpose(1, 2)
+
+        q, k, v = split(self.q(x)), split(self.k(x)), split(self.v(x))
+
+        # A dot product of d terms has a spread of about sqrt(d). Dividing by
+        # that keeps the softmax from saturating, which would kill gradients.
+        scores = q @ k.transpose(-2, -1) / self.d ** 0.5  # (B, heads, T, T)
+
+        # Causal mask: a token can only look at itself and earlier tokens.
+        # A score of -inf becomes a weight of exactly 0 after the softmax.
+        mask = torch.ones(T, T, dtype=torch.bool, device=x.device).triu(1)
+        scores = scores.masked_fill(mask, float("-inf"))
+
+        out = scores.softmax(dim=-1) @ v  # (B, heads, T, d)
+        return self.o(out.transpose(1, 2).reshape(B, T, C))  # join the heads
 
 
 class Transformer(nn.Module):
     def __init__(self, p, d_model=128, n_heads=4, d_mlp=512):
         super().__init__()
-        raise NotImplementedError("write Transformer.__init__")
+        # p numbers plus the "=" token
+        self.tok = nn.Parameter(torch.randn(p + 1, d_model) / d_model ** 0.5)
+        self.pos = nn.Parameter(torch.randn(3, d_model) / d_model ** 0.5)
+        self.attn = Attention(d_model, n_heads)
+        self.up = nn.Linear(d_model, d_mlp)
+        self.down = nn.Linear(d_mlp, d_model)
+        self.unembed = nn.Linear(d_model, p, bias=False)
 
     def forward(self, x):
-        raise NotImplementedError("write Transformer.forward")
+        h = self.tok[x] + self.pos  # (B, 3, C)
+        h = (h + self.attn(h))[:, -1]  # only the "=" position predicts: (B, C)
+        h = h + self.down(F.relu(self.up(h)))  # (B, C)
+        return self.unembed(h)  # one score per possible answer: (B, p)
