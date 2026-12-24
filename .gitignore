@@ -1,0 +1,4 @@
+.venv/
+runs/
+pilot/
+__pycache__/
